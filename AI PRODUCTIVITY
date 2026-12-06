@@ -1,0 +1,277 @@
+
+import streamlit as st
+import json
+import os
+from openai import OpenAI
+from pypdf import PdfReader
+
+# ---------------- PAGE CONFIG ----------------
+
+st.set_page_config(
+    page_title="GenAI Capstone Assistant",
+    page_icon="🤖",
+    layout="wide"
+)
+
+st.title("🤖 GenAI Capstone Assistant")
+st.write("Study | Career | Coding | Research | Document Assistant")
+
+# ---------------- SIDEBAR ----------------
+
+api_key = st.sidebar.text_input(
+    "Enter OpenAI API Key",
+    type="password",
+    value=os.getenv("OPENAI_API_KEY", "")
+)
+
+model = st.sidebar.text_input("Model", "gpt-4o-mini")
+
+assistant_mode = st.sidebar.selectbox(
+    "Choose Assistant",
+    [
+        "Study Assistant",
+        "Career Assistant",
+        "Coding Assistant",
+        "Research Assistant",
+        "Interview Assistant",
+        "Document Assistant"
+    ]
+)
+
+uploaded_file = st.sidebar.file_uploader(
+    "Upload PDF Document",
+    type=["pdf"]
+)
+
+# ---------------- SESSION STATE ----------------
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "document_text" not in st.session_state:
+    st.session_state.document_text = ""
+
+# ---------------- PDF PROCESSING ----------------
+
+if uploaded_file:
+    reader = PdfReader(uploaded_file)
+
+    text = ""
+
+    for page in reader.pages:
+        text += page.extract_text() or ""
+
+    st.session_state.document_text = text
+
+    st.sidebar.success("Document uploaded successfully!")
+
+# ---------------- TOOLS ----------------
+
+def word_count(text):
+    return len(text.split())
+
+
+def create_study_plan(topic):
+    return {
+        "plan": [
+            f"Day 1: Introduction to {topic}",
+            f"Day 2: Learn core concepts of {topic}",
+            f"Day 3: Practice examples",
+            f"Day 4: Build a mini project",
+            f"Day 5: Revise and evaluate"
+        ]
+    }
+
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "word_count",
+            "description": "Count words in text",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string"
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": False
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_study_plan",
+            "description": "Create a five-day study plan",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string"
+                    }
+                },
+                "required": ["topic"],
+                "additionalProperties": False
+            }
+        }
+    }
+]
+
+# ---------------- TOOL EXECUTION ----------------
+
+def execute_tool(name, arguments):
+
+    if name == "word_count":
+        return word_count(**arguments)
+
+    elif name == "create_study_plan":
+        return create_study_plan(**arguments)
+
+    return "Unknown tool"
+
+
+# ---------------- CHAT HISTORY ----------------
+
+for message in st.session_state.messages:
+
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+
+# ---------------- USER INPUT ----------------
+
+user_input = st.chat_input("Ask your GenAI assistant...")
+
+if user_input:
+
+    if not api_key:
+        st.error("Please enter your OpenAI API key.")
+        st.stop()
+
+    client = OpenAI(api_key=api_key)
+
+    st.session_state.messages.append(
+        {
+            "role": "user",
+            "content": user_input
+        }
+    )
+
+    with st.chat_message("user"):
+        st.markdown(user_input)
+
+    system_prompt = f"""
+    You are a helpful {assistant_mode}.
+
+    Give accurate, simple, structured answers.
+
+    If document context is provided, use it to answer
+    document-related questions. Do not invent document facts.
+
+    Use tools when appropriate.
+
+    Explain answers clearly.
+    """
+
+    conversation = [
+        {
+            "role": "system",
+            "content": system_prompt
+        }
+    ]
+
+    conversation.extend(st.session_state.messages[-12:])
+
+    if st.session_state.document_text:
+
+        conversation.append(
+            {
+                "role": "system",
+                "content": (
+                    "Uploaded document content:\n"
+                    + st.session_state.document_text[:15000]
+                )
+            }
+        )
+
+    # ---------------- AGENT LOOP ----------------
+
+    with st.chat_message("assistant"):
+
+        try:
+
+            for step in range(5):
+
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=conversation,
+                    tools=tools,
+                    tool_choice="auto"
+                )
+
+                assistant_message = response.choices[0].message
+
+                conversation.append(
+                    assistant_message.model_dump(
+                        exclude_none=True
+                    )
+                )
+
+                # Final response
+                if not assistant_message.tool_calls:
+
+                    answer = assistant_message.content
+
+                    st.markdown(answer)
+
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": answer
+                        }
+                    )
+
+                    break
+
+                # Execute selected tools
+                for tool_call in assistant_message.tool_calls:
+
+                    function_name = tool_call.function.name
+
+                    arguments = json.loads(
+                        tool_call.function.arguments
+                    )
+
+                    try:
+                        result = execute_tool(
+                            function_name,
+                            arguments
+                        )
+                    except Exception as error:
+                        result = str(error)
+
+                    conversation.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "content": json.dumps(result)
+                        }
+                    )
+
+            else:
+                st.warning("Agent reached its tool-call limit.")
+
+        except Exception as error:
+            st.error(f"Error: {error}")
+
+
+# ---------------- CLEAR CHAT ----------------
+
+if st.sidebar.button("Clear Conversation"):
+
+    st.session_state.messages = []
+
+    st.rerun()
